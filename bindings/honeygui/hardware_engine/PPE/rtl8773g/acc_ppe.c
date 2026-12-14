@@ -25,10 +25,23 @@
 #include "trace.h"
 #include "font_rendering_utils.h"
 #include "def_file.h"
+#include "fmc_platform.h"
 
 #define F_APP_GUI_USE_PSRAM 1
 #define PSRAM_GUI_HEAP_ADDR SPIC1_MEM_BASE
-void *sync_sem;
+
+#ifndef ACC_PPE_THREAD_SYNC
+#define ACC_PPE_THREAD_SYNC 1
+#endif
+#ifndef ACC_IDU_THREAD_SYNC
+#define ACC_IDU_THREAD_SYNC 1
+#endif
+#define PPE_THREAD_SYNC_ON() (ACC_PPE_THREAD_SYNC && gui_get_acc()->enable_thread_sync)
+#define IDU_THREAD_SYNC_ON() (ACC_IDU_THREAD_SYNC && gui_get_acc()->enable_thread_sync)
+
+static void *ppe_sync_sem;
+static void *idu_sync_sem;
+static uint8_t hw_acc_init_count;
 
 static void ppe_wait_finish_blocking(void);
 
@@ -53,12 +66,12 @@ extern void sw_acc_blit(draw_img_t *image, struct gui_dispdev *dc, struct gui_re
 #endif
 
 /* Default blur strength for IMG_A8_BLUR (matches gui_win / gui_view blur). */
-#ifndef GUI_A8_BLUR_DEGREE
-#define GUI_A8_BLUR_DEGREE 237
+#ifndef GUI_MVE_MAX_BLUR_DEGREE
+#define GUI_MVE_MAX_BLUR_DEGREE 225
 #endif
 
-static uint8_t *cache_buf1;
-static uint8_t *cache_buf2;
+static uint8_t *cache_buf1 = NULL;
+static uint8_t *cache_buf2 = NULL;
 static uint8_t *cache_buf = NULL;
 static int32_t last_cache_size = 0;
 static uint8_t high_speed_dma_channel_num = 0xFF;
@@ -390,7 +403,7 @@ bool hw_idu_decode(ppe_rect_t *rect, uint8_t *input, uint32_t buffer_stride, uin
     dma_cfg.TX_DMA_channel_num = high_speed_dma_channel_num;
     dma_cfg.TX_FIFO_INT_threshold = 8;
     dma_cfg.RX_FIFO_INT_threshold = 8;
-    if (gui_get_acc()->enable_thread_sync)
+    if (IDU_THREAD_SYNC_ON())
     {
         IDU_State_Record record = {0};
         IDU_Interrupt_Config int_cfg = {0};
@@ -403,7 +416,7 @@ bool hw_idu_decode(ppe_rect_t *rect, uint8_t *input, uint32_t buffer_stride, uin
         }
         else
         {
-            if (sync_sem && os_sem_take(sync_sem, 10000))
+            if (idu_sync_sem && os_sem_take(idu_sync_sem, 10000))
             {
                 IDU_Clean_State(&record);
                 return true;
@@ -552,39 +565,19 @@ void acc_get_intersect_area(draw_img_t *image, ppe_rect_t *new_rect, ppe_rect_t 
     }
 }
 
-bool acc_get_src_rect_area(ppe_rect_t *src_rect, gui_rect_t *rect)
+static bool acc_clip_draw_rect(ppe_rect_t *draw_rect, const gui_rect_t *clip_rect)
 {
-    if (src_rect->x1 > rect->x2 || src_rect->y1 > rect->y2 || src_rect->x2 < rect->x1 ||
-        src_rect->y2 < rect->y1)
+    if (clip_rect == NULL)
     {
-        return false;
+        return draw_rect->x1 <= draw_rect->x2 && draw_rect->y1 <= draw_rect->y2;
     }
-    if (src_rect->x1 < rect->x1)
-    {
-        src_rect->x1 = rect->x1;
-    }
-    if (src_rect->y1 < rect->y1)
-    {
-        src_rect->y1 = rect->y1;
-    }
-    if (src_rect->x2 > rect->x2)
-    {
-        src_rect->x2 = rect->x2;
-    }
-    if (src_rect->y2 > rect->y2)
-    {
-        src_rect->y2 = rect->y2;
-    }
-    int new_w = src_rect->x2 - src_rect->x1 + 1;
-    int new_h = src_rect->y2 - src_rect->y1 + 1;
-    if (new_w <= 0 || new_h <= 0)
-    {
-        return false;
-    }
-    else
-    {
-        return true;
-    }
+
+    draw_rect->x1 = _UI_MAX(draw_rect->x1, clip_rect->x1);
+    draw_rect->y1 = _UI_MAX(draw_rect->y1, clip_rect->y1);
+    draw_rect->x2 = _UI_MIN(draw_rect->x2, clip_rect->x2);
+    draw_rect->y2 = _UI_MIN(draw_rect->y2, clip_rect->y2);
+
+    return draw_rect->x1 <= draw_rect->x2 && draw_rect->y1 <= draw_rect->y2;
 }
 
 static bool init_target_from_dc(ppe_buffer_t *target, struct gui_dispdev *dc)
@@ -684,24 +677,20 @@ static void setup_filter_black_color_key(ppe_buffer_t *source)
 
 static void ppe_wait_finish_blocking(void)
 {
-    if (gui_get_acc()->enable_thread_sync && sync_sem != NULL)
+    if (PPE_THREAD_SYNC_ON() && ppe_sync_sem != NULL)
     {
-        if (!os_sem_take(sync_sem, 1000))
+        while (PPE_Is_Busy())
         {
-            PPE_Finish();
+            if (!os_sem_take(ppe_sync_sem, 1000))
+            {
+                PPE_Finish();
+                break;
+            }
         }
     }
     else
     {
         PPE_Finish();
-    }
-}
-
-static void ppe_wait_finish(void)
-{
-    if (!gui_get_acc()->enable_async)
-    {
-        ppe_wait_finish_blocking();
     }
 }
 
@@ -778,65 +767,26 @@ void hw_acc_blit_direct(draw_img_t *image, struct gui_dispdev *dc, struct gui_re
     source.win_x_max = target.width - 1;
     source.win_y_min = 0;
     source.win_y_max = target.height - 1;
-    if (rect != NULL)
+
+    ppe_rect_t constraint = {.x1 = x_min, .y1 = y_min, .x2 = x_max, .y2 = y_max};
+    if (!acc_clip_draw_rect(&constraint, rect))
     {
-        source.address += (rect->x1 + rect->y1 * source.stride) * PPE_Get_Pixel_Size(
-                              source.format) / PPE_BYTE_SIZE;
-        source.width = rect->x2 - rect->x1 + 1;
-        source.height = rect->y2 - rect->y1 + 1;
-        ppe_buffer_t virtual_target;
-        memset(&virtual_target, 0, sizeof(ppe_buffer_t));
-        virtual_target.width = dc->screen_width;
-        virtual_target.height = dc->screen_height;
-        ppe_rect_t src_rect = {.x1 = rect->x1, .y1 = rect->y1,
-                               .x2 = rect->x2, .y2 = rect->y2
+        return;
+    }
+    ppe_rect_t section_rect = {.x1 = dc->section.x1, .y1 = dc->section.y1,
+                               .x2 = dc->section.x2, .y2 = dc->section.y2
                               };
-        ppe_rect_t dst_rect;
-        if (ppe_get_area(&dst_rect, &src_rect, (ppe_matrix_t *)&image->matrix, &virtual_target))
-        {
-            x_min = dst_rect.x1;
-            y_min = dst_rect.y1;
-            x_max = dst_rect.x2;
-            y_max = dst_rect.y2;
-        }
-    }
-    ppe_rect_t constraint = (ppe_rect_t) {.x1 = x_min - dc->section.x1, .y1 = y_min - dc->section.y1, .x2 = dc->fb_width - 1, .y2 = dc->fb_height - 1};
-    if (constraint.x1 < 0)
+    if (!ppe_intersect_area(&constraint, &constraint, &section_rect))
     {
-        constraint.x1 = 0;
+        return;
     }
-    if (constraint.y1 < 0)
-    {
-        constraint.y1 = 0;
-    }
-    if (x_max >= dc->section.x1 + dc->fb_width)
-    {
-        constraint.x2 = dc->section.x1 + dc->fb_width - 1;
-    }
-    else
-    {
-        constraint.x2 = x_max - dc->section.x1;
-    }
-    if (y_max >= dc->section.y1 + dc->fb_height)
-    {
-        constraint.y2 = dc->fb_height - 1;
-    }
-    else
-    {
-        constraint.y2 = y_max - dc->section.y1;
-    }
+    constraint.x1 -= dc->section.x1;
+    constraint.y1 -= dc->section.y1;
+    constraint.x2 -= dc->section.x1;
+    constraint.y2 -= dc->section.y1;
+
     ppe_matrix_t inverse;
     memcpy(&inverse, &image->inverse, sizeof(float) * 9);
-    if (rect != NULL)
-    {
-        ppe_matrix_t pre_trans;
-        ppe_get_identity(&pre_trans);
-        pre_trans.m[0][2] = rect->x1 * -1.0f;
-        pre_trans.m[1][2] = rect->y1 * -1.0f;
-        ppe_mat_multiply(&pre_trans, &inverse);
-        memcpy(&inverse, &pre_trans, sizeof(float) * 9);
-        ppe_translate(0, dc->section.y1, &pre_trans);
-    }
     ppe_translate(0, dc->section.y1, &inverse);
     source.high_quality = true;
     if (image->blend_mode == IMG_FILTER_BLACK)
@@ -847,15 +797,14 @@ void hw_acc_blit_direct(draw_img_t *image, struct gui_dispdev *dc, struct gui_re
     {
         source.high_quality = false;
         if ((source.format == PPE_RGB565 || source.format == PPE_RGB888 || head->type == PALETTE) \
-            && image->blend_mode != IMG_FILTER_BLACK)
+            && image->blend_mode != IMG_FILTER_BLACK && image->opacity_value == 0xFF)
         {
             method = PPE_BLEND_BYPASS;
         }
     }
-    PPE_Finish();
     PPE_ERR err = PPE_Blit_Inverse(&target, &source, NULL, &inverse, &constraint,
                                    method);
-    ppe_wait_finish();
+    ppe_wait_finish_blocking();
     return;
 }
 
@@ -873,6 +822,10 @@ void hw_acc_blit_rect(draw_img_t *image, struct gui_dispdev *dc, struct gui_rect
     {
         return;
     }
+    if (!acc_clip_draw_rect(&constraint_rect, rect))
+    {
+        return;
+    }
     if (image->opacity_value <= PPE_ACC_MIN_OPA)
     {
         return;
@@ -886,28 +839,11 @@ void hw_acc_blit_rect(draw_img_t *image, struct gui_dispdev *dc, struct gui_rect
     source.address = (uint32_t)image->data + sizeof(struct gui_rgb_data_head);
     source.format = PPE_ABGR8888;
     source.opacity = image->opacity_value;
-    if (rect != NULL)
-    {
-        source.width = rect->x2 - rect->x1 + 1;
-        source.height = rect->y2 - rect->y1 + 1;
-        source.stride = source.width;
-    }
-    else
-    {
-        source.width = image->img_w;
-        source.height = image->img_h;
-        source.stride = image->img_w;
-    }
+    source.width = image->img_w;
+    source.height = image->img_h;
+    source.stride = image->img_w;
     ppe_matrix_t inverse;
     memcpy(&inverse, &image->inverse, sizeof(ppe_matrix_t));
-    if (rect != NULL)
-    {
-        ppe_matrix_t pre_trans;
-        ppe_get_identity(&pre_trans);
-        pre_trans.m[0][2] = rect->x1 * -1.0f;
-        pre_trans.m[1][2] = rect->y1 * -1.0f;
-        ppe_mat_multiply(&pre_trans, &inverse);
-    }
     ppe_translate(0, dc->section.y1, &inverse);
     gui_rect_file_head_t *rect_header = (gui_rect_file_head_t *)image->data;
     gui_color_t color = {.color.argb_full = rect_header->color.color.argb_full};
@@ -932,14 +868,13 @@ void hw_acc_blit_rect(draw_img_t *image, struct gui_dispdev *dc, struct gui_rect
     source.win_y_max = target.height - 1;
     source.address = (uint32_t)image->data + sizeof(struct gui_rgb_data_head);
 
-    PPE_Finish();
     PPE_ERR err = PPE_Blit_Inverse(&target, &source, NULL, &inverse, &constraint_rect,
                                    PPE_BLEND_CONST_COLOR);
     if (err != PPE_SUCCESS)
     {
         DBG_DIRECT("PPE err %d", err);
     }
-    ppe_wait_finish();
+    ppe_wait_finish_blocking();
 }
 
 void hw_acc_blit_simple(draw_img_t *image, struct gui_dispdev *dc, struct gui_rect *rect)
@@ -948,15 +883,9 @@ void hw_acc_blit_simple(draw_img_t *image, struct gui_dispdev *dc, struct gui_re
                             .x2 = (image->img_target_w + image->img_target_x - 1),
                             .y2 = (image->img_target_h + image->img_target_y - 1)
                            };
-    if (rect != NULL)
+    if (!acc_clip_draw_rect(&draw_rect, rect))
     {
-        ppe_rect_t scope_rect = {.x1 = rect->x1 + image->img_target_x, .x2 = rect->x2 + image->img_target_x,
-                                 .y1 = rect->y1 + image->img_target_y, .y2 = rect->y2 + image->img_target_y
-                                };
-        if (!ppe_intersect_area(&draw_rect, &draw_rect, &scope_rect))
-        {
-            return;
-        }
+        return;
     }
     ppe_rect_t buf_rect = {.x1 = dc->section.x1, .x2 = dc->section.x2,
                            .y1 = dc->section.y1, .y2 = dc->section.y2
@@ -1008,7 +937,7 @@ void hw_acc_blit_simple(draw_img_t *image, struct gui_dispdev *dc, struct gui_re
         }
         else
         {
-            bare_blit_by_dma(&target, &source, &source_rect, &draw_rect);
+            bare_blit_by_dma(&target, &source, &source_rect, &constraint_rect);
         }
         return;
     }
@@ -1084,7 +1013,6 @@ void hw_acc_blit_simple(draw_img_t *image, struct gui_dispdev *dc, struct gui_re
         return;
     }
     source.high_quality = false;
-    PPE_Finish();
     PPE_ERR err = PPE_Blit_Inverse(&target, &source, NULL, &inverse, &constraint_rect, method);
     if (err != PPE_SUCCESS)
     {
@@ -1149,40 +1077,15 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
                 image->blend_mode == IMG_RECT || image->blend_mode == IMG_COVER_MODE)
             {
 
-                if ((x_max < dc->section.x1) || (y_max < dc->section.y1)
-                    || (x_min >= dc->section.x1 + dc->fb_width) || (y_min >= dc->section.y1 + dc->fb_height))
+                ppe_rect_t dst_rect = {.x1 = x_min, .y1 = y_min, .x2 = x_max, .y2 = y_max};
+                ppe_rect_t section_rect = {.x1 = dc->section.x1, .y1 = dc->section.y1,
+                                           .x2 = dc->section.x2, .y2 = dc->section.y2
+                                          };
+                if (!ppe_intersect_area(&dst_rect, &dst_rect, &section_rect) ||
+                    !acc_clip_draw_rect(&dst_rect, rect))
                 {
                     return;
                 }
-                ppe_rect_t dst_rect = {.x1 = x_min - dc->section.x1, .y1 = y_min - dc->section.y1, .x2 = dc->fb_width - 1, .y2 = dc->fb_height - 1};
-                if (dst_rect.x1 < 0)
-                {
-                    dst_rect.x1 = 0;
-                }
-                if (dst_rect.y1 < 0)
-                {
-                    dst_rect.y1 = 0;
-                }
-                if (x_max > dc->section.x2)
-                {
-                    dst_rect.x2 = dc->fb_width - 1;
-                }
-                else
-                {
-                    dst_rect.x2 = x_max;
-                }
-                if (y_max >= dc->section.y1 + dc->fb_height)
-                {
-                    dst_rect.y2 = dc->fb_height - 1;
-                }
-                else
-                {
-                    dst_rect.y2 = y_max - dc->section.y1;
-                }
-                dst_rect.x2 += dc->section.x1;
-                dst_rect.y2 += dc->section.y1;
-                dst_rect.x1 += dc->section.x1;
-                dst_rect.y1 += dc->section.y1;
                 ppe_rect_t src_rect;
                 ppe_matrix_t inv_matrix;
                 if (image->blend_mode == IMG_BYPASS_MODE || image->blend_mode == IMG_COVER_MODE)
@@ -1192,33 +1095,9 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
                     source.width = image->img_w;
                     source.height = image->img_h;
                     source.stride = image->img_w;
-                    bool ret = ppe_get_area(&src_rect, &dst_rect, &inv_matrix, &source);
-#if !PPE_BARE_COPY_ACCURATE
-                    if (src_rect.w % 2)
-                    {
-                        src_rect.w -= 1;
-                        if (src_rect.w == 0)
-                        {
-                            return;
-                        }
-                    }
-#endif
-                    if (!ret)
+                    if (!ppe_get_area(&src_rect, &dst_rect, &inv_matrix, &source))
                     {
                         return;
-                    }
-                    if (rect != NULL)
-                    {
-                        int16_t x0 = src_rect.x1;
-                        int16_t y0 = src_rect.y1;
-                        if (!acc_get_src_rect_area(&src_rect, rect))
-                        {
-                            return;
-                        }
-                        dst_rect.x1 += (src_rect.x1 - x0);
-                        dst_rect.y1 += (src_rect.y1 - y0);
-                        dst_rect.x2 += (src_rect.x1 - x0);
-                        dst_rect.y2 += (src_rect.y1 - y0);
                     }
                 }
                 dst_rect.x1 -= dc->section.x1;
@@ -1266,7 +1145,7 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
                     color.color.rgba.r = tmp;
                     PPE_Finish();
                     PPE_Mask(&target, color.color.argb_full, &dst_rect);
-                    ppe_wait_finish();
+                    ppe_wait_finish_blocking();
                     return;
                 }
             }
@@ -1407,6 +1286,22 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
         constraint.y1 += dc->section.y1;
         constraint.y2 += dc->section.y1;
     }
+    if (rect != NULL)
+    {
+        ppe_rect_t constraint_rect = {.x1 = constraint.x1 + dc->section.x1,
+                                      .y1 = constraint.y1,
+                                      .x2 = constraint.x2 + dc->section.x1,
+                                      .y2 = constraint.y2
+                                     };
+        if (!acc_clip_draw_rect(&constraint_rect, rect))
+        {
+            return;
+        }
+        constraint.x1 = constraint_rect.x1 - dc->section.x1;
+        constraint.y1 = constraint_rect.y1;
+        constraint.x2 = constraint_rect.x2 - dc->section.x1;
+        constraint.y2 = constraint_rect.y2;
+    }
     bool ret = false;
     if ((image->matrix.m[2][0] == 0 && image->matrix.m[2][1] == 0 && image->blend_mode != IMG_RECT) ||
         dc->type != DC_RAMLESS)
@@ -1485,7 +1380,7 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
                 {
                     if (i == block_num - 1)
                     {
-                        return;
+                        break;
                     }
                     else
                     {
@@ -1509,21 +1404,6 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
                     old_rect.y2 += 1;
                 }
 
-            }
-            if (rect != NULL)
-            {
-                bool res = acc_get_src_rect_area(&old_rect, rect);
-                if (!res)
-                {
-                    if (i == block_num - 1)
-                    {
-                        return;
-                    }
-                    else
-                    {
-                        continue;
-                    }
-                }
             }
             int new_cache_size = (old_rect.x2 - old_rect.x1 + 1) * (old_rect.y2 - old_rect.y1 + 1)\
                                  * PPE_Get_Pixel_Size(source.format) / 8 + 4;
@@ -1558,7 +1438,7 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
                 if (head->compress)
                 {
                     GUI_ASSERT(new_cache_size < CACHE_BUF_SIZE);
-                    return;
+                    break;
                 }
             }
 #endif
@@ -1599,7 +1479,7 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
                 restore_cache_buf();
                 if (head->compress)
                 {
-                    return;
+                    break;
                 }
                 if (dc->type == DC_RAMLESS)
                 {
@@ -1612,15 +1492,6 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
         }
         else
         {
-            if (rect != NULL)
-            {
-                ppe_get_identity(&pre_trans);
-                pre_trans.m[0][2] = rect->x1 * -1.0f;
-                pre_trans.m[1][2] = rect->y1 * -1.0f;
-                ppe_mat_multiply(&pre_trans, &inverse);
-                source.width = rect->x2 - rect->x1 + 1;
-                source.height = rect->y2 - rect->y1 + 1;
-            }
             ppe_translate(0, dc->section.y1, &inverse);
             gui_rect_file_head_t *rect_header = (gui_rect_file_head_t *)image->data;
             gui_color_t color = {.color.argb_full = rect_header->color.color.argb_full};
@@ -1645,8 +1516,9 @@ void hw_acc_blit_cache(draw_img_t *image, struct gui_dispdev *dc, struct gui_rec
         }
         PPE_Finish();
         PPE_ERR err = PPE_Blit_Inverse(&target, &source, NULL, &inverse, &ppe_rect, method);
-        ppe_wait_finish();
+        PPE_Mask_Interrupt(PPE_ALL_OVER_INT, ENABLE);
     }
+    PPE_Finish();
 }
 
 void *hw_acc_idu_decode(void *input)
@@ -1827,10 +1699,7 @@ void hw_blit_font(draw_font_t *font, font_glyph_t *glyph)
     PPE_Finish();
     PPE_ERR err = PPE_Blit_Inverse(&target, &source, NULL, &inverse, &constraint,
                                    PPE_BLEND_PREMULTIPLY);
-    //if(!gui_get_acc()->enable_async)
-    {
-        PPE_Finish();
-    }
+    PPE_Finish();
     if (err != PPE_SUCCESS)
     {
         DBG_DIRECT("font err %d", err);
@@ -1866,12 +1735,14 @@ void hw_acc_memset(uint8_t *addr, gui_color_t color, uint32_t len/*pixel count*/
     target.win_y_max = target.height - 1;
     uint32_t abgr_color = color.color.rgba.a << 24 | color.color.rgba.b << 16 | color.color.rgba.g << 8
                           | color.color.rgba.r;
+    ppe_wait_finish_blocking();
     PPE_Clear(&target, abgr_color, NULL);
-    ppe_wait_finish();
+    ppe_wait_finish_blocking();
 }
 
 void hw_acc_prepare_cb(draw_img_t *img, gui_rect_t *rect)
 {
+    (void)rect;
     if (img->matrix.m[2][2] != 1 || img->matrix.m[0][1] != 0 || \
         img->matrix.m[1][0] != 0 || img->matrix.m[2][0] != 0 || \
         img->matrix.m[2][1] != 0)
@@ -1884,20 +1755,10 @@ void hw_acc_prepare_cb(draw_img_t *img, gui_rect_t *rect)
         float x2 = 0;
         float y2 = 0;
 
-        if (rect == NULL)
-        {
-            x1 = 0;
-            y1 = 0;
-            x2 = img->img_w - 1;
-            y2 = img->img_h - 1;
-        }
-        else
-        {
-            x1 = _UI_MAX(0, rect->x1);
-            y1 = _UI_MAX(0, rect->y1);
-            x2 = _UI_MIN(img->img_w - 1, rect->x2);
-            y2 = _UI_MIN(img->img_h - 1, rect->y2);
-        }
+        x1 = 0;
+        y1 = 0;
+        x2 = img->img_w - 1;
+        y2 = img->img_h - 1;
 
         pox.x = x1;
         pox.y = y1;
@@ -2017,6 +1878,56 @@ void hw_acc_end_cb(draw_img_t *image)
     return;
 }
 
+static bool ppe_transform_a8_mask(draw_img_t *image, const gui_rect_t *mask_rect,
+                                  uint8_t *mask)
+{
+    ppe_buffer_t target, source;
+    memset(&target, 0, sizeof(ppe_buffer_t));
+    memset(&source, 0, sizeof(ppe_buffer_t));
+
+    target.address = (uint32_t)mask;
+    target.width = mask_rect->x2 - mask_rect->x1 + 1;
+    target.height = mask_rect->y2 - mask_rect->y1 + 1;
+    target.stride = target.width;
+    target.format = PPE_A8;
+    target.opacity = 0xFF;
+    target.const_color = 0xFFFFFFFF;
+    target.win_x_max = target.width - 1;
+    target.win_y_max = target.height - 1;
+
+    source.address = (uint32_t)image->data + sizeof(gui_rgb_data_head_t);
+    source.width = image->img_w;
+    source.height = image->img_h;
+    source.stride = image->img_w;
+    source.format = PPE_A8;
+    source.opacity = 0xFF;
+    source.const_color = 0xFFFFFFFF;
+    source.win_x_max = target.width - 1;
+    source.win_y_max = target.height - 1;
+    source.high_quality = true;
+
+    ppe_matrix_t inverse;
+    memcpy(&inverse, &image->inverse, sizeof(inverse));
+    ppe_translate(mask_rect->x1, mask_rect->y1, &inverse);
+
+    PPE_ERR err = PPE_Clear(&target, 0, NULL);
+    if (err != PPE_SUCCESS)
+    {
+        DBG_DIRECT("PPE A8 mask clear err %d", err);
+        return false;
+    }
+    ppe_wait_finish_blocking();
+
+    err = PPE_Blit_Inverse(&target, &source, NULL, &inverse, NULL, PPE_BLEND_SRC);
+    if (err != PPE_SUCCESS)
+    {
+        DBG_DIRECT("PPE A8 mask transform err %d", err);
+        return false;
+    }
+    ppe_wait_finish_blocking();
+    return true;
+}
+
 void hw_acc_blit_a8_blur(draw_img_t *image, struct gui_dispdev *dc, struct gui_rect *rect)
 {
     gui_rect_t img_rect =
@@ -2026,10 +1937,12 @@ void hw_acc_blit_a8_blur(draw_img_t *image, struct gui_dispdev *dc, struct gui_r
         .x2 = image->img_target_x + (int16_t)image->img_target_w - 1,
         .y2 = image->img_target_y + (int16_t)image->img_target_h - 1,
     };
-    if (image->acc_user == NULL)
-    {
-        blur_prepare(&img_rect, &image->acc_user);
-    }
+    gui_rect_t draw_rect = img_rect;
+    gui_rect_t screen_rect = {0, 0, dc->screen_width - 1, dc->screen_height - 1};
+    gui_rect_t mask_rect = {0};
+    bool visible = rect == NULL || rect_intersect(&draw_rect, &draw_rect, rect);
+    uint8_t blur_degree = (uint8_t)(((uint32_t)image->opacity_value * GUI_MVE_MAX_BLUR_DEGREE
+                                     + 127U) / 255U);
 
     uint32_t c_a = (image->fg_color_set & 0xFF000000);
     uint32_t c_r = (image->fg_color_set & 0x00FF0000);
@@ -2037,20 +1950,65 @@ void hw_acc_blit_a8_blur(draw_img_t *image, struct gui_dispdev *dc, struct gui_r
     uint32_t c_b = (image->fg_color_set & 0x000000FF);
     uint32_t ppe_abgr = (c_a | (c_r >> 16) | c_g | (c_b << 16));
 
-    const uint8_t *a8_base = (const uint8_t *)image->data + sizeof(gui_rgb_data_head_t);
-    hw_acc_blur_a8(dc, &img_rect, GUI_A8_BLUR_DEGREE, image->acc_user,
-                   a8_base, (int16_t)image->img_w,
-                   image->img_target_x, image->img_target_y, ppe_abgr);
-
-    /* Free scratch memory after the last section. */
-    if (dc->section_count == dc->section_total - 1 && image->acc_user != NULL)
+    struct acc_engine *acc = gui_get_acc();
+    if (visible && image->img_w > 0 && image->img_h > 0 &&
+        (blur_degree != 0U || c_a != 0U) &&
+        rect_intersect(&draw_rect, &draw_rect, &screen_rect) &&
+        rect_intersect(&mask_rect, &draw_rect, &dc->section))
     {
-        blur_depose(&image->acc_user);
+        if ((blur_degree != 0U) && (image->acc_user == NULL) && (acc != NULL)
+            && (acc->blur != NULL) && (acc->blur->prepare != NULL))
+        {
+            acc->blur->prepare(&image->acc_user);
+        }
+
+        if (image->matrix.m[0][0] == 1.0f && image->matrix.m[1][1] == 1.0f &&
+            image->matrix.m[0][1] == 0.0f && image->matrix.m[1][0] == 0.0f &&
+            image->matrix.m[2][0] == 0.0f && image->matrix.m[2][1] == 0.0f &&
+            image->matrix.m[2][2] == 1.0f)
+        {
+            gui_rect_t a8_rect =
+            {
+                .x1 = image->img_target_x,
+                .y1 = image->img_target_y,
+                .x2 = image->img_target_x + image->img_w - 1,
+                .y2 = image->img_target_y + image->img_h - 1,
+            };
+            if (rect_intersect(&draw_rect, &draw_rect, &a8_rect))
+            {
+                const uint8_t *a8_base = (const uint8_t *)image->data + sizeof(gui_rgb_data_head_t);
+                hw_acc_blur_a8(dc, &draw_rect, blur_degree, image->acc_user,
+                               a8_base, (int16_t)image->img_w,
+                               image->img_target_x, image->img_target_y, ppe_abgr);
+            }
+        }
+        else
+        {
+            uint16_t mask_w = mask_rect.x2 - mask_rect.x1 + 1;
+            uint16_t mask_h = mask_rect.y2 - mask_rect.y1 + 1;
+            uint8_t *mask = gui_malloc((uint32_t)mask_w * mask_h + 8U);
+            if (mask != NULL)
+            {
+                if (ppe_transform_a8_mask(image, &mask_rect, mask))
+                {
+                    hw_acc_blur_a8(dc, &draw_rect, blur_degree, image->acc_user,
+                                   mask, (int16_t)mask_w, mask_rect.x1, mask_rect.y1, ppe_abgr);
+                }
+                gui_free(mask);
+            }
+        }
+    }
+
+    if ((dc->section_count == dc->section_total - 1) && (image->acc_user != NULL)
+        && (acc != NULL) && (acc->blur != NULL) && (acc->blur->release != NULL))
+    {
+        acc->blur->release(&image->acc_user);
     }
 }
 
 #if !PPE_RASTER_USE_SW_BLEND
-static bool hw_acc_blit_raster_horizontal(draw_img_t *image, struct gui_dispdev *dc)
+static bool hw_acc_blit_raster_horizontal(draw_img_t *image, struct gui_dispdev *dc,
+                                          struct gui_rect *rect)
 {
     struct gui_rgb_data_head *head = image->data;
     if (head == NULL || image->raster_prog <= 0.0f)
@@ -2074,6 +2032,17 @@ static bool hw_acc_blit_raster_horizontal(draw_img_t *image, struct gui_dispdev 
     y1 = _UI_MAX(y1, 0);
     x2 = _UI_MIN(x2, dc->screen_width - 1);
     y2 = _UI_MIN(y2, dc->screen_height - 1);
+    if (rect != NULL)
+    {
+        x1 = _UI_MAX(x1, rect->x1);
+        y1 = _UI_MAX(y1, rect->y1);
+        x2 = _UI_MIN(x2, rect->x2);
+        y2 = _UI_MIN(y2, rect->y2);
+    }
+    if (x1 > x2 || y1 > y2)
+    {
+        return true;
+    }
 
     int32_t src_x1 = x1 + (int32_t)image->inverse.m[0][2];
     int32_t src_y1 = y1 + (int32_t)image->inverse.m[1][2];
@@ -2307,7 +2276,8 @@ static bool hw_acc_blit_raster_horizontal(draw_img_t *image, struct gui_dispdev 
     return true;
 }
 
-static bool hw_acc_blit_raster_vertical(draw_img_t *image, struct gui_dispdev *dc)
+static bool hw_acc_blit_raster_vertical(draw_img_t *image, struct gui_dispdev *dc,
+                                        struct gui_rect *rect)
 {
     struct gui_rgb_data_head *head = image->data;
     if (head == NULL || image->raster_prog <= 0.0f)
@@ -2331,6 +2301,17 @@ static bool hw_acc_blit_raster_vertical(draw_img_t *image, struct gui_dispdev *d
     y1 = _UI_MAX(y1, 0);
     x2 = _UI_MIN(x2, dc->screen_width - 1);
     y2 = _UI_MIN(y2, dc->screen_height - 1);
+    if (rect != NULL)
+    {
+        x1 = _UI_MAX(x1, rect->x1);
+        y1 = _UI_MAX(y1, rect->y1);
+        x2 = _UI_MIN(x2, rect->x2);
+        y2 = _UI_MIN(y2, rect->y2);
+    }
+    if (x1 > x2 || y1 > y2)
+    {
+        return true;
+    }
 
     int32_t src_x1 = x1 + (int32_t)image->inverse.m[0][2];
     int32_t src_y1 = y1 + (int32_t)image->inverse.m[1][2];
@@ -2532,8 +2513,8 @@ void hw_acc_blit(draw_img_t *image, struct gui_dispdev *dc, struct gui_rect *rec
         return;
 #else
         bool handled = image->blend_mode == IMG_RASTER_HORIZONTAL ?
-                       hw_acc_blit_raster_horizontal(image, dc) :
-                       hw_acc_blit_raster_vertical(image, dc);
+                       hw_acc_blit_raster_horizontal(image, dc, rect) :
+                       hw_acc_blit_raster_vertical(image, dc, rect);
         if (handled)
         {
             return;
@@ -2549,7 +2530,8 @@ void hw_acc_blit(draw_img_t *image, struct gui_dispdev *dc, struct gui_rect *rec
     {
         hw_acc_blit_rect(image, dc, rect);
     }
-    else if (!head->compress)
+    else if (!head->compress && (!FMC_IS_SPIC0_ADDR((uint32_t)image->data) || CACHE_BUF_SIZE == 0 ||
+                                 cache_buf1 == NULL))
     {
         hw_acc_blit_direct(image, dc, rect);
     }
@@ -2608,7 +2590,6 @@ static bool hw_acc_mix_a_rgb_internal(uint8_t *a, uint16_t a_width, uint16_t a_h
     output.win_y_min = 0;
     output.win_y_max = h - 1;
 
-    PPE_Finish();
     PPE_ERR err = PPE_Mix_Alpha(&mix_a, &mix_rgb, &output, vertical);
     if (err != PPE_SUCCESS)
     {
@@ -2635,6 +2616,44 @@ bool hw_acc_mix_a_rgb_vertical(uint8_t *a, uint8_t *rgb, uint16_t rgb_stride,
                                      argb, w, h, true);
 }
 
+static void ppe_a8_recolor(uint8_t *buffer, int16_t width, int16_t height,
+                           uint16_t fb_stride, PPE_PIXEL_FORMAT fb_format,
+                           const uint8_t *a8_row, int16_t a8_stride, uint32_t recolor)
+{
+    ppe_matrix_t inverse;
+    ppe_get_identity(&inverse);
+    ppe_buffer_t target, source;
+    memset(&source, 0, sizeof(ppe_buffer_t));
+    memset(&target, 0, sizeof(ppe_buffer_t));
+
+    target.width = width;
+    target.height = height;
+    target.stride = fb_stride;
+    target.format = fb_format;
+    target.opacity = 0xFF;
+    target.const_color = 0xFFFFFFFF;
+    target.address = (uint32_t)buffer;
+    target.win_x_min = 0;
+    target.win_x_max = width - 1;
+    target.win_y_min = 0;
+    target.win_y_max = height - 1;
+
+    source.width = width;
+    source.height = height;
+    source.stride = a8_stride;
+    source.format = PPE_A8;
+    source.address = (uint32_t)a8_row;
+    source.opacity = 0xFF;
+    source.const_color = recolor;
+    source.win_x_min = 0;
+    source.win_x_max = width - 1;
+    source.win_y_min = 0;
+    source.win_y_max = height - 1;
+
+    PPE_Blit_Inverse(&target, &source, NULL, &inverse, NULL, PPE_BLEND_PREMULTIPLY);
+    ppe_wait_finish_blocking();
+}
+
 void hw_acc_blur_a8(struct gui_dispdev *dc, gui_rect_t *rect, uint8_t blur_degree, void *cache_mem,
                     const uint8_t *a8_base, int16_t a8_stride,
                     int16_t a8_origin_x, int16_t a8_origin_y, uint32_t recolor)
@@ -2648,15 +2667,45 @@ void hw_acc_blur_a8(struct gui_dispdev *dc, gui_rect_t *rect, uint8_t blur_degre
     int16_t blur_h = blur_rect.y2 - blur_rect.y1 + 1;
     uint8_t  bpp   = dc->bit_depth / 8;
 
-    uint8_t *blur_copy = (uint8_t *)gui_malloc((uint32_t)blur_w * (uint32_t)blur_h * bpp);
-    if (blur_copy == NULL)
+    PPE_PIXEL_FORMAT fb_format;
+    switch (dc->bit_depth)
     {
+    case 16:
+        fb_format = PPE_RGB565;
+        break;
+    case 24:
+        fb_format = PPE_RGB888;
+        break;
+    case 32:
+        fb_format = PPE_ARGB8888;
+        break;
+    default:
         return;
     }
 
     uint8_t *buffer = dc->frame_buf +
                       ((blur_rect.y1 - dc->section.y1) * dc->fb_width +
                        (blur_rect.x1 - dc->section.x1)) * bpp;
+    const uint8_t *a8_row = a8_base +
+                            (blur_rect.y1 - a8_origin_y) * a8_stride +
+                            (blur_rect.x1 - a8_origin_x);
+
+    if (blur_degree == 0U)
+    {
+        if (recolor & 0xFF000000)
+        {
+            ppe_a8_recolor(buffer, blur_w, blur_h, dc->fb_width, fb_format,
+                           a8_row, a8_stride, recolor);
+        }
+        return;
+    }
+
+    uint8_t *blur_copy = (uint8_t *)gui_malloc((uint32_t)blur_w * (uint32_t)blur_h * bpp);
+    if (blur_copy == NULL)
+    {
+        return;
+    }
+
     for (int16_t row = 0; row < blur_h; row++)
     {
         memcpy(blur_copy + (uint32_t)row * blur_w * bpp,
@@ -2669,20 +2718,25 @@ void hw_acc_blur_a8(struct gui_dispdev *dc, gui_rect_t *rect, uint8_t blur_degre
                               ? (int16_t)dc->screen_height - 1 : rect->y2;
     int16_t target_h        = onscreen_bottom - onscreen_top + 1;
 
-    gui_rect_t local_rect = {0, 0, blur_w - 1, target_h - 1};
+    gui_rect_t target_rect = {0, 0, blur_w - 1, target_h - 1};
+    gui_rect_t valid_rect =
+    {
+        .x1 = 0,
+        .y1 = blur_rect.y1 - onscreen_top,
+        .x2 = blur_w - 1,
+        .y2 = blur_rect.y2 - onscreen_top,
+    };
 
-    gui_dispdev_t fake_dc = {0};
-    fake_dc.frame_buf     = blur_copy;
-    fake_dc.fb_width      = (uint16_t)blur_w;
-    fake_dc.screen_width  = (uint16_t)blur_w;
-    fake_dc.screen_height = (uint16_t)target_h;
-    fake_dc.bit_depth     = dc->bit_depth;
-    fake_dc.section.x1    = 0;
-    fake_dc.section.y1    = blur_rect.y1 - onscreen_top;
-    fake_dc.section.x2    = blur_w - 1;
-    fake_dc.section.y2    = blur_rect.y2 - onscreen_top;
-
-    gui_get_acc()->blur(&fake_dc, &local_rect, blur_degree, cache_mem);
+    gui_rect_t buffer_rect = valid_rect;
+    struct acc_engine *acc = gui_get_acc();
+    if ((acc == NULL) || (acc->blur == NULL) || (acc->blur->process == NULL))
+    {
+        gui_free(blur_copy);
+        return;
+    }
+    acc->blur->process(blur_copy, blur_w, dc->bit_depth,
+                       &buffer_rect, &valid_rect, &target_rect,
+                       blur_degree, cache_mem);
 
     uint8_t *argb_combine = (uint8_t *)gui_malloc((uint32_t)blur_w * (uint32_t)blur_h * 4 + 8);
     if (argb_combine == NULL)
@@ -2690,30 +2744,14 @@ void hw_acc_blur_a8(struct gui_dispdev *dc, gui_rect_t *rect, uint8_t blur_degre
         gui_free(blur_copy);
         return;
     }
-    const uint8_t *a8_row  = a8_base +
-                             (blur_rect.y1 - a8_origin_y) * a8_stride +
-                             (blur_rect.x1 - a8_origin_x);
-    uint8_t       *p_out   = buffer;
-    uint8_t       *p_blur  = blur_copy;
-    PPE_PIXEL_FORMAT blur_format;
-    switch (dc->bit_depth)
+    uint8_t *p_blur = blur_copy;
+    if (!hw_acc_mix_a_rgb((uint8_t *)a8_row, (uint16_t)a8_stride, p_blur, blur_w, fb_format,
+                          argb_combine, blur_w, blur_h))
     {
-    case 16:
-        blur_format = PPE_RGB565;
-        break;
-    case 24:
-        blur_format = PPE_RGB888;
-        break;
-    case 32:
-        blur_format = PPE_ARGB8888;
-        break;
-    default:
         gui_free(argb_combine);
         gui_free(blur_copy);
         return;
     }
-    hw_acc_mix_a_rgb((uint8_t *)a8_row, (uint16_t)a8_stride, p_blur, blur_w, blur_format,
-                     argb_combine, blur_w, blur_h);
 
     ppe_matrix_t inverse;
     ppe_get_identity(&inverse);
@@ -2723,22 +2761,7 @@ void hw_acc_blur_a8(struct gui_dispdev *dc, gui_rect_t *rect, uint8_t blur_degre
     target.width = blur_w;
     target.height = blur_h;
     target.stride = dc->fb_width;
-    switch (dc->bit_depth)
-    {
-    case 16:
-        target.format = PPE_RGB565;
-        break;
-    case 24:
-        target.format = PPE_RGB888;
-        break;
-    case 32:
-        target.format = PPE_ARGB8888;
-        break;
-    default:
-        gui_free(argb_combine);
-        gui_free(blur_copy);
-        return;
-    }
+    target.format = fb_format;
     target.opacity = 0xFF;
     target.const_color = 0xFFFFFFFF;
     target.address = (uint32_t)buffer;
@@ -2759,19 +2782,15 @@ void hw_acc_blur_a8(struct gui_dispdev *dc, gui_rect_t *rect, uint8_t blur_degre
     source.win_y_min = 0;
     source.win_y_max = target.height - 1;
 
-    PPE_Blit_Inverse(&target, &source, NULL, &inverse, NULL, PPE_BLEND_PREMULTIPLY);
-    PPE_Finish();
+    PPE_Blit_Inverse(&target, &source, NULL, &inverse, NULL, PPE_BLEND_SRC_OVER);
+    ppe_wait_finish_blocking();
     gui_free(argb_combine);
     gui_free(blur_copy);
 
     if (recolor & 0xFF000000)
     {
-        source.address = (uint32_t)a8_row;
-        source.stride = a8_stride;
-        source.const_color = recolor;
-        source.format = PPE_A8;
-        PPE_Blit_Inverse(&target, &source, NULL, &inverse, NULL, PPE_BLEND_PREMULTIPLY);
-        PPE_Finish();
+        ppe_a8_recolor(buffer, blur_w, blur_h, dc->fb_width, fb_format,
+                       a8_row, a8_stride, recolor);
     }
 }
 
@@ -2781,7 +2800,10 @@ static void ppe_handler(void)
     {
         PPE_Mask_All_Interrupt(ENABLE);
         PPE_Clear_Interrupt(PPE_ALL_OVER_INT);
-        os_sem_give(sync_sem);
+        if (ppe_sync_sem != NULL)
+        {
+            os_sem_give(ppe_sync_sem);
+        }
     }
 }
 
@@ -2792,14 +2814,33 @@ static void idu_handler(void)
         IDU_INTConfig(IDU_DECOMPRESS_FINISH_INT, DISABLE);
         IDU_MaskINTConfig(IDU_DECOMPRESS_FINISH_INT, ENABLE);
         IDU_ClearINTPendingBit(IDU_DECOMPRESS_FINISH_INT);
-        os_sem_give(sync_sem);
+        if (idu_sync_sem != NULL)
+        {
+            os_sem_give(idu_sync_sem);
+        }
+    }
+    if (IDU_GetINTStatus(IDU_DECOMPRESS_ERROR_INT))
+    {
+        IDU_INTConfig(IDU_DECOMPRESS_ERROR_INT, DISABLE);
+        IDU_MaskINTConfig(IDU_DECOMPRESS_ERROR_INT, ENABLE);
+        IDU_ClearINTPendingBit(IDU_DECOMPRESS_ERROR_INT);
     }
 }
 
 void hw_acc_init(void)
 {
-    cache_buf1 = gui_get_acc()->hw_acc_cache_mem;
-    CACHE_BUF_SIZE = gui_get_acc()->hw_acc_cache_size;
+    if (hw_acc_init_count++ != 0U)
+    {
+        return;
+    }
+    struct acc_engine *acc = gui_get_acc();
+    if ((acc == NULL) || (acc->blit == NULL))
+    {
+        hw_acc_init_count = 0U;
+        return;
+    }
+    cache_buf1 = acc->cache_mem;
+    CACHE_BUF_SIZE = acc->cache_size;
     if (cache_buf1)
     {
         GUI_ASSERT(CACHE_BUF_SIZE != 0);
@@ -2819,19 +2860,27 @@ void hw_acc_init(void)
     {
         GDMA_channel_request(&low_speed_dma_channel_num, NULL, false);
     }
-    if (gui_get_acc() != NULL && gui_get_acc()->enable_thread_sync)
+    if (PPE_THREAD_SYNC_ON())
     {
-        os_sem_create(&sync_sem, "sync_sem", 0, 1);
+        if (!os_sem_create(&ppe_sync_sem, "ppe_sync_sem", 0, 1))
+        {
+            ppe_sync_sem = NULL;
+        }
         RamVectorTableUpdate(PPE_VECTORn, ppe_handler);
         PPE_Clear_Interrupt(PPE_ALL_OVER_INT);
         PPE_Mask_All_Interrupt(ENABLE);
-        PPE_Mask_Interrupt(PPE_ALL_OVER_INT, DISABLE);
         NVIC_InitTypeDef PPE_NVIC_InitStruct;
         PPE_NVIC_InitStruct.NVIC_IRQChannel = PPE_IRQn;
         PPE_NVIC_InitStruct.NVIC_IRQChannelPriority = 3;
         PPE_NVIC_InitStruct.NVIC_IRQChannelCmd = ENABLE;
         NVIC_Init(&PPE_NVIC_InitStruct);
-
+    }
+    if (IDU_THREAD_SYNC_ON())
+    {
+        if (!os_sem_create(&idu_sync_sem, "idu_sync_sem", 0, 1))
+        {
+            idu_sync_sem = NULL;
+        }
         RamVectorTableUpdate(IDU_VECTORn, idu_handler);
         IDU_MaskINTConfig(IDU_LINE_DECOMPRESS_FINISH_INT, ENABLE);
         IDU_MaskINTConfig(IDU_RX_FIFO_THRESHOLD_INT, ENABLE);
@@ -2856,3 +2905,121 @@ void hw_acc_init(void)
         NVIC_Init(&IDU_NVIC_InitStruct);
     }
 }
+
+void hw_acc_deinit(void)
+{
+    if ((hw_acc_init_count == 0U) || (--hw_acc_init_count != 0U))
+    {
+        return;
+    }
+    NVIC_DisableIRQ(PPE_IRQn);
+    NVIC_DisableIRQ(IDU_IRQn);
+    PPE_Mask_All_Interrupt(ENABLE);
+    PPE_Clear_Interrupt(PPE_ALL_OVER_INT);
+    IDU_MaskINTConfig(IDU_DECOMPRESS_FINISH_INT, ENABLE);
+    IDU_MaskINTConfig(IDU_DECOMPRESS_ERROR_INT, ENABLE);
+    IDU_ClearINTPendingBit(IDU_DECOMPRESS_FINISH_INT);
+    IDU_ClearINTPendingBit(IDU_DECOMPRESS_ERROR_INT);
+
+    if (ppe_sync_sem != NULL)
+    {
+        os_sem_delete(ppe_sync_sem);
+        ppe_sync_sem = NULL;
+    }
+    if (idu_sync_sem != NULL)
+    {
+        os_sem_delete(idu_sync_sem);
+        idu_sync_sem = NULL;
+    }
+    if (high_speed_dma_channel_num != 0xFF)
+    {
+        GDMA_channel_release(high_speed_dma_channel_num);
+        high_speed_dma_channel_num = 0xFF;
+    }
+    if (low_speed_dma_channel_num != 0xFF)
+    {
+        GDMA_channel_release(low_speed_dma_channel_num);
+        low_speed_dma_channel_num = 0xFF;
+    }
+
+    RCC_PeriphClockCmd(APBPeriph_IDU, APBPeriph_IDU_CLOCK, DISABLE);
+    PPE_CLK_ENABLE(DISABLE);
+    cache_buf1 = NULL;
+    CACHE_BUF_SIZE = 0;
+}
+
+bool hw_acc_blit_scale(uint8_t *target_buffer, const uint8_t *source_buffer,
+                       uint16_t source_width, uint16_t source_height,
+                       uint16_t source_stride, uint16_t target_stride,
+                       uint8_t factor, uint16_t target_width, uint16_t target_height,
+                       uint8_t bytes_per_pixel, bool scale_up)
+{
+    if ((target_buffer == NULL) || (source_buffer == NULL) || (factor == 0U))
+    {
+        return false;
+    }
+
+    if ((bytes_per_pixel != 2U) && (bytes_per_pixel != 3U) && (bytes_per_pixel != 4U))
+    {
+        return false;
+    }
+
+    ppe_buffer_t target, source;
+    memset(&target, 0, sizeof(ppe_buffer_t));
+    memset(&source, 0, sizeof(ppe_buffer_t));
+
+    PPE_PIXEL_FORMAT format = bytes_per_pixel == 2 ? PPE_RGB565 : bytes_per_pixel == 3 ? PPE_RGB888 :
+                              PPE_ARGB8888;
+    target.format = format;
+    target.address = (uint32_t)target_buffer;
+    target.width = target_width;
+    target.height = target_height;
+    target.stride = target_stride;
+    target.const_color = 0xFFFFFFFF;
+    target.win_x_min = 0;
+    target.win_x_max = target.width - 1;
+    target.win_y_min = 0;
+    target.win_y_max = target.height - 1;
+
+    source.format = format;
+    source.address = (uint32_t)source_buffer;
+    source.width = source_width;
+    source.height = source_height;
+    source.stride = source_stride;
+    source.const_color = 0xFFFFFFFF;
+    source.opacity = 0xFF;
+    source.win_x_min = 0;
+    source.win_x_max = target.width - 1;
+    source.win_y_min = 0;
+    source.win_y_max = target.height - 1;
+
+    ppe_matrix_t inverse;
+    ppe_get_identity(&inverse);
+    float scale = scale_up ? 1.0f / (float)factor : (float)factor;
+    ppe_scale(scale, scale, &inverse);
+    ppe_rect_t constraint = {.x1 = 0, .y1 = 0, .x2 = target.width - 1, .y2 = target.height - 1};
+    PPE_ERR err = PPE_Blit_Inverse(&target, &source, NULL, &inverse, &constraint, PPE_BLEND_BYPASS);
+    PPE_Clear_Interrupt(PPE_ALL_OVER_INT);
+    PPE_Mask_All_Interrupt(ENABLE);
+    if (err != PPE_SUCCESS)
+    {
+        return false;
+    }
+    PPE_Finish();
+    return true;
+}
+
+gui_blit_ops_t hw_acc_blit_ops =
+{
+    .init = hw_acc_init,
+    .process = hw_acc_blit,
+    .deinit = hw_acc_deinit,
+};
+
+gui_idu_ops_t hw_acc_idu_ops =
+{
+    .init = hw_acc_init,
+    .load = hw_acc_idu_decode,
+    .release = hw_acc_idu_free,
+    .deinit = hw_acc_deinit,
+};
